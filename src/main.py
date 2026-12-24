@@ -7,6 +7,8 @@ import datetime
 from fpdf import FPDF
 from PIL import Image as Imagepillow
 import json
+import re
+import urllib.parse
 import threading
 import random
 import copy
@@ -19,7 +21,7 @@ from kivy.config import Config
 import asynckivy as ak
 from kivy.core.window import Window
 from kivy.core.clipboard import Clipboard
-from kivy.utils import platform
+from kivy.utils import platform, escape_markup
 try:
     from android.runnable import run_on_ui_thread  # type: ignore
 except ImportError:
@@ -4736,6 +4738,128 @@ class Widget_Principal(ScreenManager):
     # PANTALLA DE REPOSITORIO 
     # -----------------------
 
+    _UNIDADES_VALIDAS_REPO = ("Todas", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X")
+    _EXTENSION_A_TIPO_REPO = {
+        ".pdf": "PDF",
+        ".doc": "Documento de word",
+        ".docx": "Documento de word",
+        ".xls": "Hoja de Excel",
+        ".xlsx": "Hoja de Excel",
+        ".jpg": "Imagen",
+        ".png": "Imagen",
+        ".epub": "Libro",
+    }
+    _MAX_BYTES_SUBIDA_REPO = 100 * 1000 * 1000
+    _listado_render_token = 0
+
+    def _es_url_repositorio_valida(self, url):
+        if not isinstance(url, str):
+            return False
+        url_limpia = url.strip()
+        if not url_limpia or "\\" in url_limpia or any(ord(c) < 32 or ord(c) == 127 for c in url_limpia):
+            return False
+        try:
+            parsed_url = urllib.parse.urlparse(url_limpia)
+            parsed_base = urllib.parse.urlparse(str(BASE_URL).strip())
+        except Exception:
+            return False
+        if parsed_url.scheme not in ("http", "https") or parsed_url.scheme != parsed_base.scheme:
+            return False
+        if not parsed_url.netloc or parsed_url.netloc.lower() != parsed_base.netloc.lower():
+            return False
+        if parsed_url.username is not None or parsed_url.password is not None:
+            return False
+        prefijo_path = f"{parsed_base.path.rstrip('/')}/storage/buckets/{BUCKET_ID}/files/"
+        if not parsed_url.path.startswith(prefijo_path):
+            return False
+        resto = parsed_url.path[len(prefijo_path):]
+        if not resto or resto.startswith("/"):
+            return False
+        unquoted_path = urllib.parse.unquote(parsed_url.path)
+        if ".." in parsed_url.path.split("/") or ".." in unquoted_path.split("/") or "\\" in unquoted_path:
+            return False
+        return True
+
+    def _recortar_nombre_archivo(self, nombre, max_len=32):
+        texto = str(nombre or "archivo")
+        if len(texto) <= max_len:
+            return texto
+        base, ext = os.path.splitext(texto)
+        if ext and len(ext) < max_len:
+            return f"{base[:max_len - len(ext)]}{ext}"
+        return texto[:max_len]
+
+    def _desescapar_markup_repo(self, texto):
+        return str(texto or "").replace("&bl;", "[").replace("&br;", "]").replace("&amp;", "&")
+
+    def _sanear_componente_ruta_repo(self, texto, defecto="archivo"):
+        limpio = os.path.basename(str(texto or "").strip().replace("\\", "/"))
+        limpio = re.sub(r'[^\w\-. ()áéíóúüñÁÉÍÓÚÜÑ]', '_', limpio).strip()
+        while ".." in limpio:
+            limpio = limpio.replace("..", ".")
+        limpio = limpio.lstrip(". ").rstrip(". ")
+        if not limpio or limpio in (".", ".."):
+            return defecto
+        return self._recortar_nombre_archivo(limpio, 120)
+
+    def _construir_nombre_con_sufijo_repo(self, nombre_saneado, doc_id):
+        id_str = str(doc_id or "")
+        sufijo_raw = id_str[8:] or id_str
+        sufijo = re.sub(r'[^a-zA-Z0-9_-]', '', sufijo_raw)
+        base, ext = os.path.splitext(nombre_saneado)
+        if sufijo:
+            return f"{base}_{sufijo}{ext}"
+        return nombre_saneado
+
+    def _verificar_ruta_dentro_de_repo(self, ruta_objetivo, ruta_base):
+        try:
+            base_real = os.path.realpath(ruta_base)
+            objetivo_real = os.path.realpath(ruta_objetivo)
+            return os.path.commonpath([base_real, objetivo_real]) == base_real
+        except ValueError:
+            return False
+
+    def _limpiar_sesion_local_repo(self, mostrar_expirada=False):
+        if STORE.exists('auth'):
+            STORE.delete('auth')
+        if hasattr(self, 'pantalla_repositorio') and self.pantalla_repositorio:
+            self.pantalla_repositorio.email_verification = False
+            self.pantalla_repositorio.nombre_usuario = ""
+        if mostrar_expirada:
+            self.mostrar_snackbar('Tu sesión ha expirado. Inicia sesión nuevamente.')
+
+    def _es_respuesta_401(self, req, result):
+        return getattr(req, 'resp_status', None) == 401 or (
+            isinstance(result, dict) and result.get('code') == 401
+        )
+
+    def _eliminar_archivo_bucket(self, file_id):
+        if not file_id:
+            return
+        file_id_seguro = urllib.parse.quote(str(file_id), safe="")
+        url = f"{BASE_URL}/storage/buckets/{BUCKET_ID}/files/{file_id_seguro}"
+
+        def _ok(req, res):
+            Logger.info("Archivo huérfano eliminado del bucket.")
+
+        def _fail(req, res):
+            Logger.error(
+                f"No se pudo eliminar archivo huérfano del bucket (HTTP {getattr(req, 'resp_status', 'desconocido')})."
+            )
+
+        def _err(req, err):
+            Logger.error("Error de red al eliminar archivo huérfano del bucket.")
+
+        UrlRequest(
+            url,
+            req_headers=self.get_headers(requiere_auth=True),
+            method='DELETE',
+            ca_file=certifi.where(),
+            on_success=_ok,
+            on_failure=_fail,
+            on_error=_err,
+        )
+
     def mostrar_guia_repositorio(self, *args):
         if self.guia_repositorio:
             dialogo_informacion = MDDialog(
@@ -4814,10 +4938,12 @@ class Widget_Principal(ScreenManager):
         self.menu_repositorio.items = menu_items_repositorio
         self.menu_repositorio.open()
 
-    def seleccionar_materia_repo(self, codigo):
+    def seleccionar_materia_repo(self, codigo, mostrar_aviso=True):
         if self.menu_repositorio.open:
             self.menu_repositorio.dismiss()
-        materia = self.materias_dict[codigo]
+        materia = self.materias_dict.get(codigo)
+        if not materia:
+            return
         pantalla_repositorio = self.get_screen("Repositorio")
         pantalla_repositorio.materia = materia.nombre
         pantalla_repositorio.codigo_materia = materia.codigo
@@ -4829,69 +4955,127 @@ class Widget_Principal(ScreenManager):
         pantalla_repositorio.nro_otros = 0
 
         def documentos_recibidos(docs):
+            if pantalla_repositorio.codigo_materia != codigo:
+                return
+            pantalla_repositorio.nro_parciales = 0
+            pantalla_repositorio.nro_libros = 0
+            pantalla_repositorio.nro_apuntes = 0
+            pantalla_repositorio.nro_guias_teoricas = 0
+            pantalla_repositorio.nro_guias_ejercicios = 0
+            pantalla_repositorio.nro_otros = 0
             if not docs:
                 return
-            else:
-                for doc in docs:
-                    if doc["categoria"] == "Parciales y prácticas": pantalla_repositorio.nro_parciales += 1
-                    elif doc["categoria"] == "Libros y documentos": pantalla_repositorio.nro_libros += 1
-                    elif doc["categoria"] == "Apuntes y notas": pantalla_repositorio.nro_apuntes += 1
-                    elif doc["categoria"] == "Guías Teóricas": pantalla_repositorio.nro_guias_teoricas += 1
-                    elif doc["categoria"] == "Guías de ejercicios":pantalla_repositorio.nro_guias_ejercicios += 1
-                    elif doc["categoria"] == "Otros": pantalla_repositorio.nro_otros += 1
-                    
-        self.consultar_documentos(codigo, documentos_recibidos)
+            for doc in docs:
+                if not isinstance(doc, dict) or doc.get("oculto", False):
+                    continue
+                categoria = doc.get("categoria")
+                if categoria == "Parciales y prácticas": pantalla_repositorio.nro_parciales += 1
+                elif categoria == "Libros y documentos": pantalla_repositorio.nro_libros += 1
+                elif categoria == "Apuntes y notas": pantalla_repositorio.nro_apuntes += 1
+                elif categoria == "Guías Teóricas": pantalla_repositorio.nro_guias_teoricas += 1
+                elif categoria == "Guías de ejercicios": pantalla_repositorio.nro_guias_ejercicios += 1
+                elif categoria == "Otros": pantalla_repositorio.nro_otros += 1
 
-    def consultar_documentos(self, codigo, callback):
-        if codigo in self.repositorio_cache.keys():
+        self.consultar_documentos(codigo, documentos_recibidos, mostrar_aviso=mostrar_aviso)
+
+    def consultar_documentos(self, codigo, callback, mostrar_aviso=True):
+        if codigo in self.repositorio_cache:
             return callback(self.repositorio_cache[codigo])
-        else:
+        if mostrar_aviso:
             self.mostrar_snackbar("Espera un momento", "Consultando documentos...", 2)
 
-        import urllib.parse
-        
-        # 1. La sintaxis obligatoria de Appwrite REST API es un objeto JSON
-        consulta_dict = {
-            "method": "equal",
-            "attribute": "cod_materia",
-            "values": [codigo]
-        }
-        
-        # 2. Convertimos el diccionario a un string JSON sin espacios residuales
-        consulta_json = json.dumps(consulta_dict, separators=(',', ':'))
-        
-        # 3. Empaquetamos el string JSON dentro del parámetro queries[] y codificamos la URL
-        parametros_seguros = urllib.parse.urlencode({'queries[]': consulta_json})
-        
-        url = f"{BASE_URL}/databases/{DATABASE_ID}/collections/{COLLECTION_ID}/documents?{parametros_seguros}"
-        
-        def exito(req, result):
-            documentos = result.get('documents', [])
-            self.repositorio_cache[codigo] = documentos
-            return callback(documentos)
-            
-        def fallo(req, result):
-            self.mostrar_snackbar('Error al consultar materia')
+        PAGE_LIMIT = 100
+        MAX_PAGINAS = 50
+        acumulados = []
+        vistos_ids = set()
 
-        def error_red(req, result):
-            self.mostrar_snackbar('Error de conexión.')
-        
-        UrlRequest(url, req_headers=self.get_headers(requiere_auth=False), method='GET', on_success=exito, on_failure=fallo, on_error=error_red)
+        def solicitar_pagina(cursor_after=None, pagina_actual=1):
+            queries = [
+                json.dumps(
+                    {
+                        "method": "equal",
+                        "attribute": "cod_materia",
+                        "values": [codigo],
+                    },
+                    separators=(',', ':'),
+                ),
+                json.dumps(
+                    {
+                        "method": "limit",
+                        "values": [PAGE_LIMIT],
+                    },
+                    separators=(',', ':'),
+                ),
+            ]
+            if cursor_after:
+                queries.append(
+                    json.dumps(
+                        {
+                            "method": "cursorAfter",
+                            "values": [cursor_after],
+                        },
+                        separators=(',', ':'),
+                    )
+                )
 
-    def get_headers(self, requiere_auth=False):
-        headers = {
-            "Content-Type": "application/json",
-            "X-Appwrite-Project": PROJECT_ID
-        }
-        if requiere_auth and store.exists('auth'):
-            headers['Cookie'] = store.get('auth')['cookie']
-        return headers
+            parametros_seguros = urllib.parse.urlencode([('queries[]', q) for q in queries])
+            url = f"{BASE_URL}/databases/{DATABASE_ID}/collections/{COLLECTION_ID}/documents?{parametros_seguros}"
+
+            def exito(req, result):
+                pagina = result.get('documents', []) if isinstance(result, dict) else []
+                for doc in pagina:
+                    if not isinstance(doc, dict):
+                        continue
+                    doc_id = doc.get('$id')
+                    if doc_id:
+                        if doc_id in vistos_ids:
+                            continue
+                        vistos_ids.add(doc_id)
+                    acumulados.append(doc)
+
+                if len(pagina) == PAGE_LIMIT and pagina_actual < MAX_PAGINAS:
+                    ultimo_doc = pagina[-1]
+                    ultimo_id = ultimo_doc.get('$id') if isinstance(ultimo_doc, dict) else None
+                    if ultimo_id and ultimo_id != cursor_after:
+                        solicitar_pagina(cursor_after=ultimo_id, pagina_actual=pagina_actual + 1)
+                        return
+
+                self.repositorio_cache[codigo] = acumulados
+                return callback(acumulados)
+
+            def fallo(req, result):
+                Logger.error(
+                    f"Error al consultar materia (HTTP {getattr(req, 'resp_status', 'desconocido')})."
+                )
+                self.mostrar_snackbar('Error al consultar materia')
+
+            def error_red(req, error):
+                Logger.error("Error de red al consultar materia.")
+                self.mostrar_snackbar('Error de conexión.')
+
+            UrlRequest(
+                url,
+                req_headers=self.get_headers(requiere_auth=False),
+                method='GET',
+                ca_file=certifi.where(),
+                on_success=exito,
+                on_failure=fallo,
+                on_error=error_red,
+            )
+
+        solicitar_pagina()
 
     def sesion_activa(self):
         return STORE.exists('auth')
 
     def dialogo_sesion(self, *args):
         if self.sesion_activa():
+            nombre_seguro = escape_markup(str(self.pantalla_repositorio.nombre_usuario or ""))
+            estado_email = (
+                "Tu email está verificado."
+                if self.pantalla_repositorio.email_verification
+                else "Tu email no está verificado."
+            )
             dialogo_informacion = MDDialog(
             MDDialogIcon(
                 icon="account-check",
@@ -4900,7 +5084,7 @@ class Widget_Principal(ScreenManager):
             ),
             MDDialogHeadlineText(text="[b]Sesión Iniciada[/b]"),
             MDDialogSupportingText(
-                text=f"Bienvenido, {self.pantalla_repositorio.nombre_usuario}.\n{("Tu email está verificado." if self.pantalla_repositorio.email_verification else "Tu email no está verificado.")}",
+                text=f"Bienvenido, {nombre_seguro}.\n{estado_email}",
                 markup=True,
                 halign="center",
             ),
@@ -5066,25 +5250,30 @@ class Widget_Principal(ScreenManager):
             "X-Appwrite-Project": PROJECT_ID
         }
         if requiere_auth and STORE.exists('auth'):
-            headers['Cookie'] = STORE.get('auth')['cookie']
+            auth_data = STORE.get('auth')
+            cookie = auth_data.get('cookie') if isinstance(auth_data, dict) else None
+            if cookie:
+                headers['Cookie'] = cookie
         return headers
 
     def iniciar_sesion(self, email, password, dlg):
         Logger.info("--- EJECUTANDO INICIO DE SESIÓN ---")
-        if email.error:
+        email_texto = (email.text or "").strip()
+        if not email_texto or email.error:
             self.mostrar_snackbar('Correo inválido.')
             return
         elif password.text == "":
             self.mostrar_snackbar('Ingresa una contraseña.')
             return
         url = f"{BASE_URL}/account/sessions/email"
-        body = json.dumps({"email": email.text, "password": password.text})
+        body = json.dumps({"email": email_texto, "password": password.text})
         
         def exito(req, result, dlg):
-            headers = req.resp_headers
+            headers = req.resp_headers or {}
             cookie_header = next((str(v) for k, v in headers.items() if k.lower() == 'set-cookie'), None)
             if cookie_header:
-                STORE.put('auth', cookie=cookie_header.split(';')[0], user_id=result.get('userId'))
+                user_id = result.get('userId') if isinstance(result, dict) else None
+                STORE.put('auth', cookie=cookie_header.split(';')[0], user_id=user_id)
                 self.mostrar_snackbar('Sesión Iniciada!')
                 self.buscar_datos_cuenta()
                 self.cerrar_dialogo(dlg)
@@ -5093,47 +5282,83 @@ class Widget_Principal(ScreenManager):
 
         def fallo(req, result):
             Logger.info("Fallo en Login")
-            if result["code"] == 400 or result["code"] == 401:
+            code = result.get("code") if isinstance(result, dict) else getattr(req, "resp_status", None)
+            if code in (400, 401):
                 self.mostrar_snackbar("Email o contraseña incorrectos", 'Datos Inválidos')
             else:
                 self.mostrar_snackbar('Error al iniciar sesión.')
-        UrlRequest(url, req_body=body, req_headers=self.get_headers(), on_success=lambda x,y, dlg=dlg: exito(x,y,dlg), on_failure=fallo)
+
+        def error_red(req, error):
+            Logger.error("Error de red en login.")
+            self.mostrar_snackbar('Error de conexión.')
+
+        UrlRequest(
+            url,
+            req_body=body,
+            req_headers=self.get_headers(),
+            ca_file=certifi.where(),
+            on_success=lambda x, y, dlg=dlg: exito(x, y, dlg),
+            on_failure=fallo,
+            on_error=error_red,
+        )
 
     def buscar_datos_cuenta(self):
         if not self.sesion_activa():
             return
         url = f"{BASE_URL}/account"
         def exito(req, result):
-            self.pantalla_repositorio.email_verification = result["emailVerification"]
-            self.pantalla_repositorio.nombre_usuario = result["name"]
+            if isinstance(result, dict):
+                self.pantalla_repositorio.email_verification = bool(result.get("emailVerification", False))
+                self.pantalla_repositorio.nombre_usuario = str(result.get("name", ""))
         def fallo(req, result): 
-            Logger.error(result)
-            self.mostrar_snackbar('Error al obtener datos de la cuenta')
+            if self._es_respuesta_401(req, result):
+                self._limpiar_sesion_local_repo(mostrar_expirada=True)
+            else:
+                Logger.error(
+                    f"Error al obtener datos de la cuenta (HTTP {getattr(req, 'resp_status', 'desconocido')})."
+                )
+                self.mostrar_snackbar('Error al obtener datos de la cuenta')
         def error_red(req, result):
+            Logger.error("Error de red al obtener datos de la cuenta.")
             self.mostrar_snackbar('Error de conexión.')
-        UrlRequest(url, req_headers=self.get_headers(requiere_auth=True), on_success=exito, on_failure=fallo, on_error=error_red)
+        UrlRequest(
+            url,
+            req_headers=self.get_headers(requiere_auth=True),
+            ca_file=certifi.where(),
+            on_success=exito,
+            on_failure=fallo,
+            on_error=error_red,
+        )
 
     def cerrar_sesion(self, dlg):
         if not self.sesion_activa(): return
         url = f"{BASE_URL}/account/sessions/current"
         def exito(req, result):
-            STORE.delete('auth')
+            self._limpiar_sesion_local_repo()
             self.mostrar_snackbar('Sesión Cerrada.')
-            self.pantalla_repositorio.email_verification = False
-            self.pantalla_repositorio.nombre_usuario = ""
             dlg.dismiss()
 
         def fallo(req, result):
-            STORE.delete('auth')
+            self._limpiar_sesion_local_repo()
             dlg.dismiss()
-            Logger.error(result)
+            Logger.error(
+                f"Fallo al cerrar sesión (HTTP {getattr(req, 'resp_status', 'desconocido')})."
+            )
             self.mostrar_snackbar('Fallo al cerrar sesión')
 
         def error_red(req, result):
-            Logger.error(result)
+            Logger.error("Error de red al cerrar sesión.")
             self.mostrar_snackbar('Error de conexión.')
 
-        UrlRequest(url, req_headers=self.get_headers(requiere_auth=True), method='DELETE', on_success=exito, on_failure=fallo, on_error=error_red)
+        UrlRequest(
+            url,
+            req_headers=self.get_headers(requiere_auth=True),
+            method='DELETE',
+            ca_file=certifi.where(),
+            on_success=exito,
+            on_failure=fallo,
+            on_error=error_red,
+        )
 
     def limpiar_cache(self):
         self.repositorio_cache = {}
@@ -5159,13 +5384,14 @@ class Widget_Principal(ScreenManager):
         self.transition = SlideTransition(direction="right")
         self.pantalla_listado.materia = self.pantalla_repositorio.materia
         self.pantalla_listado.categoria = categoria
+        self.pantalla_listado.unidad = "Todas"
         self.mostrar_documentos_listado()
 
     def mostrar_documentos_listado(self, filtro_unidad = None):
         codigo = self.pantalla_repositorio.codigo_materia
         categoria = self.pantalla_listado.categoria
-        documentos = self.repositorio_cache[codigo]
-        unidades = ["Todas","I", "II", "III", "IV", "V", "VI"]
+        documentos = list(self.repositorio_cache.get(codigo, []))
+        unidades = list(self._UNIDADES_VALIDAS_REPO)
         tipo_a_icono = {"PDF": "file-pdf-box", "Hoja de Excel": "file-excel",
                         "Documento de word": "file-word", "Imagen": "file-image",
                         "Libro": "file-document"}
@@ -5174,46 +5400,122 @@ class Widget_Principal(ScreenManager):
                 unidades = [filtro_unidad]
             self.pantalla_listado.unidad = filtro_unidad
 
+        self._listado_render_token += 1
+        token = self._listado_render_token
+
         def cargar_datos(self):
             datos_rv = []
                 
             for doc in documentos:
-                if doc["categoria"] == categoria and not doc["oculto"] and doc["unidad"] in unidades:
-                    datos_rv.append({
-                        "viewclass": "CardArchivo",
-                        "nombre_documento": doc["nombre_documento"][:32],
-                        "tipo": doc["tipo"],
-                        "nombre_autor": doc["nombre_autor"],
-                        "reportes": doc["reportes"],
-                        "peso_documento": doc["peso_documento"],
-                        "unidad": doc["unidad"],
-                        "url_archivo": doc["url_archivo"],
-                        "createdAt": doc["$createdAt"][:10],
-                        "icono": tipo_a_icono.get(doc["tipo"], ""),
-                        "id": doc["$id"]
-                        })
+                if not isinstance(doc, dict) or doc.get("oculto", False):
+                    continue
+                doc_unidad = str(doc.get("unidad") or "Todas")
+                if doc.get("categoria") != categoria or doc_unidad not in unidades:
+                    continue
+                doc_id = str(doc.get("$id") or "")
+                url_archivo = str(doc.get("url_archivo") or "")
+                if not doc_id or not url_archivo:
+                    continue
+                nombre_raw = str(doc.get("nombre_documento") or "archivo")
+                nombre_visible = escape_markup(self._recortar_nombre_archivo(nombre_raw, 32))
+                autor_visible = escape_markup(str(doc.get("nombre_autor") or "Anónimo"))
+                tipo_doc = str(doc.get("tipo") or "")
+                created_at = escape_markup(str(doc.get("$createdAt") or "")[:10])
+                peso_raw = doc.get("peso_documento", 0)
+                if isinstance(peso_raw, bool):
+                    peso_val = 0
+                elif isinstance(peso_raw, (int, float)):
+                    peso_val = peso_raw
+                else:
+                    try:
+                        peso_val = float(peso_raw)
+                    except (TypeError, ValueError):
+                        peso_val = 0
+                reportes_raw = doc.get("reportes", 0)
+                if isinstance(reportes_raw, bool):
+                    reportes_val = 0
+                else:
+                    try:
+                        reportes_val = int(reportes_raw)
+                    except (TypeError, ValueError):
+                        reportes_val = 0
+                datos_rv.append({
+                    "viewclass": "CardArchivo",
+                    "nombre_documento": nombre_visible,
+                    "tipo": tipo_doc,
+                    "nombre_autor": autor_visible,
+                    "reportes": reportes_val,
+                    "peso_documento": peso_val,
+                    "unidad": escape_markup(doc_unidad),
+                    "url_archivo": url_archivo,
+                    "createdAt": created_at,
+                    "icono": tipo_a_icono.get(tipo_doc, ""),
+                    "id": doc_id
+                    })
 
-            Clock.schedule_once(lambda dt: self._actualizar_ui_listado(datos_rv))
+            Clock.schedule_once(lambda dt, d=datos_rv, t=token: self._actualizar_ui_listado(d, t))
 
-        threading.Thread(target=cargar_datos, args=(self,)).start()
+        threading.Thread(target=cargar_datos, args=(self,), daemon=True).start()
 
-    def _actualizar_ui_listado(self, datos_rv):
+    def _actualizar_ui_listado(self, datos_rv, token=None):
+        if token is not None and token != self._listado_render_token:
+            return
         self.pantalla_listado.ids.rv_listado.data = datos_rv
 
     def descargar_documento(self, url, nombre_archivo, unidad, peso, id):
+        if not self._es_url_repositorio_valida(url):
+            Logger.warning("Descarga bloqueada: URL no autorizada.")
+            self.mostrar_snackbar('URL de archivo no válida.')
+            return
+
         app = MDApp.get_running_app()
+        codigo_actual = (
+            self.pantalla_repositorio.codigo_materia
+            if hasattr(self, 'pantalla_repositorio') and self.pantalla_repositorio
+            else None
+        )
+        nombre_original = None
+        for doc in self.repositorio_cache.get(codigo_actual, []):
+            if isinstance(doc, dict) and str(doc.get("$id") or "") == str(id):
+                if doc.get("nombre_documento"):
+                    nombre_original = str(doc["nombre_documento"])
+                break
+        if nombre_original is None:
+            nombre_original = self._desescapar_markup_repo(nombre_archivo)
+
+        materia_segura = self._sanear_componente_ruta_repo(self.pantalla_listado.materia, "Materia")
+        unidad_str = str(unidad or "Todas")
+        unidad_segura = unidad_str if unidad_str in self._UNIDADES_VALIDAS_REPO else "Todas"
+        nombre_base_seguro = self._sanear_componente_ruta_repo(nombre_original, "archivo")
+        nombre_unico = self._construir_nombre_con_sufijo_repo(nombre_base_seguro, id)
+
         nombre_destino = None
         try:
-            temp = None
             if platform == "android":
                 temp = app.ss.get_cache_dir()
             else:
                 temp = RUTA_ARCHIVOS
-            nombre_destino = os.path.join(temp, "Repositorio", self.pantalla_listado.materia, unidad, nombre_archivo + "_" + id[8:])
+            if not temp:
+                self.mostrar_snackbar('Error al preparar la descarga.')
+                return
+            base_repo = os.path.join(temp, "Repositorio")
+            nombre_destino = os.path.join(base_repo, materia_segura, unidad_segura, nombre_unico)
+            if not self._verificar_ruta_dentro_de_repo(nombre_destino, base_repo):
+                self.mostrar_snackbar('Ruta de destino inválida.')
+                return
             destino = os.path.dirname(nombre_destino)
             os.makedirs(destino, exist_ok=True)
-        except Exception as e:
-            Logger.error(f"Error al construir ruta de destino {e}")
+        except Exception:
+            Logger.error("Error al construir ruta de destino de descarga.")
+            self.mostrar_snackbar('Error al preparar la descarga.')
+            return
+
+        try:
+            peso_mb = float(peso) if not isinstance(peso, bool) else 0.0
+            if peso_mb < 0:
+                peso_mb = 0.0
+        except (TypeError, ValueError):
+            peso_mb = 0.0
 
         dialogo_informacion = MDDialog(
                 MDDialogIcon(
@@ -5239,18 +5541,27 @@ class Widget_Principal(ScreenManager):
                 auto_dismiss=False,
                 )
 
-        self.progress_indicator = MDLinearProgressIndicator(size_hint_x = 1, value = 0, pos_hint = {"center_x": .5, "center_y": .5})
-        content = MDDialogContentContainer(self.progress_indicator,
+        progress_indicator = MDLinearProgressIndicator(size_hint_x = 1, value = 0, pos_hint = {"center_x": .5, "center_y": .5})
+        self.progress_indicator = progress_indicator
+        content = MDDialogContentContainer(progress_indicator,
                                 orientation = "vertical", spacing = dp(20))
         dialogo_informacion.add_widget(content)
         dialogo_informacion.open()
 
+        def eliminar_archivo_corrupto(ruta):
+            try:
+                if ruta and os.path.exists(ruta):
+                    os.remove(ruta)
+                    Logger.info("Se borró el archivo residual.")
+            except OSError:
+                Logger.error("No se pudo borrar el archivo residual.")
 
         def exito(req, result):
             dialogo_informacion.dismiss()
-            archivo = "prueba"
             if platform == "android":
-                archivo = app.ss.copy_to_shared(nombre_destino, filepath=join("Repositorio", self.pantalla_listado.materia, unidad, nombre_archivo))
+                ruta_compartida = join("Repositorio", materia_segura, unidad_segura, nombre_unico)
+                archivo = app.ss.copy_to_shared(nombre_destino, filepath=ruta_compartida)
+                eliminar_archivo_corrupto(nombre_destino)
                 MDSnackbar(
                     MDSnackbarText(
                         text="Archivo descargado. Ubicación:",
@@ -5264,7 +5575,7 @@ class Widget_Principal(ScreenManager):
                     MDSnackbarButtonContainer(
                         MDSnackbarActionButton(
                             MDSnackbarActionButtonText(text = "Abrir"),
-                            on_release = lambda a=archivo: self.open_file(archivo),
+                            on_release = lambda instance, a=archivo: self.open_file(a),
                         ),
                         pos_hint = {"center_y": 0.5}),
                 orientation = "horizontal",    
@@ -5278,33 +5589,32 @@ class Widget_Principal(ScreenManager):
                 self.mostrar_snackbar('Archivo descargado correctamente.')
             
         def fallo(req, result):
-            Logger.error(f"{result}")
+            Logger.error(f"Error al descargar archivo (HTTP {getattr(req, 'resp_status', 'desconocido')}).")
             self.mostrar_snackbar('Error al descargar.')
             eliminar_archivo_corrupto(nombre_destino)
             dialogo_informacion.dismiss()
             
         def error_red(req, error):
-            Logger.error(f"{error}")
+            Logger.error("Error de conexión al descargar archivo.")
             self.mostrar_snackbar('Error de conexión.')
             eliminar_archivo_corrupto(nombre_destino)
             dialogo_informacion.dismiss()
 
-        def eliminar_archivo_corrupto(ruta):
-            # Kivy libera el archivo al terminar la petición, por lo que podemos borrarlo inmediatamente
-            if os.path.exists(ruta):
-                os.remove(ruta)
-                Logger.info("Se borró el archivo residual debido a un error al descargar.")
-
         def progreso(req, bytes_descargados, tamaño_total):
-            descargado = bytes_descargados / 10**6
-            print(f"Red: {bytes_descargados} bytes  {descargado}/ Total reportado por servidor: {tamaño_total} {peso}", end="\r")
-            self.progress_indicator.value = round((descargado / peso) * 100)
+            if tamaño_total and tamaño_total > 0:
+                porcentaje = (bytes_descargados / tamaño_total) * 100
+            elif peso_mb > 0:
+                porcentaje = ((bytes_descargados / 10**6) / peso_mb) * 100
+            else:
+                porcentaje = 0
+            progress_indicator.value = max(0, min(100, round(porcentaje)))
 
         # Ejecutamos la petición inyectando file_path para forzar la escritura en disco
         UrlRequest(
             url,
             file_path=nombre_destino,
             req_headers=self.get_headers(requiere_auth=False),
+            ca_file=certifi.where(),
             on_success=exito,
             on_failure=fallo,
             on_error=error_red,
@@ -5312,6 +5622,8 @@ class Widget_Principal(ScreenManager):
         )
 
     def open_file(self, archivo):
+        if not archivo:
+            return
         from androidstorage4kivy import ShareSheet
         ss = ShareSheet()
         ss.view_file(archivo)
@@ -5418,23 +5730,66 @@ class Widget_Principal(ScreenManager):
         def exito(req, result):
             # Appwrite envuelve la respuesta de la función dentro del atributo 'responseBody'
             dialogo_informacion.dismiss()
-            respuesta_cruda = result.get('responseBody', '{}')
+            respuesta_cruda = result.get('responseBody', '{}') if isinstance(result, dict) else '{}'
             try:
-                datos_funcion = json.loads(respuesta_cruda)
+                if isinstance(respuesta_cruda, str):
+                    datos_funcion = json.loads(respuesta_cruda)
+                elif isinstance(respuesta_cruda, dict):
+                    datos_funcion = respuesta_cruda
+                else:
+                    datos_funcion = {}
+                if not isinstance(datos_funcion, dict):
+                    datos_funcion = {}
                 if datos_funcion.get('exito'):
                     self.mostrar_snackbar('Reporte procesado y enviado.')
+                    codigo_actual = (
+                        self.pantalla_repositorio.codigo_materia
+                        if hasattr(self, 'pantalla_repositorio') and self.pantalla_repositorio
+                        else None
+                    )
+                    for doc in self.repositorio_cache.get(codigo_actual, []):
+                        if isinstance(doc, dict) and doc.get('$id') == documento_id:
+                            if 'reportes_totales' in datos_funcion:
+                                doc['reportes'] = datos_funcion['reportes_totales']
+                            if 'oculto' in datos_funcion:
+                                doc['oculto'] = bool(datos_funcion['oculto'])
+                            break
                     if datos_funcion.get('oculto'):
                         Logger.info("El sistema ha censurado automáticamente este archivo.")
                 else:
-                    self.mostrar_snackbar(f'{datos_funcion.get('error')}.')
+                    error_srv = datos_funcion.get('error')
+                    if error_srv:
+                        self.mostrar_snackbar(f'{error_srv}.')
+                    else:
+                        self.mostrar_snackbar('Error en el servidor.')
             except Exception:
                 self.mostrar_snackbar('Error en el servidor.')
 
         def fallo(req, result):
             dialogo_informacion.dismiss()
-            self.mostrar_snackbar('Error en el servidor.')
+            if self._es_respuesta_401(req, result):
+                self._limpiar_sesion_local_repo(mostrar_expirada=True)
+            else:
+                Logger.error(
+                    f"Error al enviar reporte (HTTP {getattr(req, 'resp_status', 'desconocido')})."
+                )
+                self.mostrar_snackbar('Error en el servidor.')
 
-        UrlRequest(url, req_body=body_request, req_headers=self.get_headers(requiere_auth=True), method='POST', on_success=exito, on_failure=fallo)
+        def error_red(req, error):
+            dialogo_informacion.dismiss()
+            Logger.error("Error de conexión al enviar reporte.")
+            self.mostrar_snackbar('Error de conexión.')
+
+        UrlRequest(
+            url,
+            req_body=body_request,
+            req_headers=self.get_headers(requiere_auth=True),
+            method='POST',
+            ca_file=certifi.where(),
+            on_success=exito,
+            on_failure=fallo,
+            on_error=error_red,
+        )
 
     # -----------------------
     # PANTALLA DE UPLOAD
@@ -5461,8 +5816,11 @@ class Widget_Principal(ScreenManager):
 
     def seleccionar_materia_upload(self, codigo):
         self.menu_repositorio.dismiss()
+        materia = self.buscar_por_codigo(codigo)
+        if not materia:
+            return
         self.pantalla_upload.codigo_materia = codigo
-        self.pantalla_upload.materia = self.buscar_por_codigo(codigo).nombre
+        self.pantalla_upload.materia = materia.nombre
 
     def seleccionar_archivo(self):
         ruta = None
@@ -5475,26 +5833,43 @@ class Widget_Principal(ScreenManager):
             app.chooser.choose_content("*/*")
 
     def archivo_seleccionado(self, ruta):
-        if not os.path.isfile(ruta):
+        if not ruta or not os.path.isfile(ruta):
             self.mostrar_snackbar('El archivo no existe o es inválido')
             return
 
-        nombre = os.path.splitext(os.path.basename(ruta))[0]
-        _ , extension = os.path.splitext(ruta)
-        tamaño_bytes = os.path.getsize(ruta)
+        nombre, extension = os.path.splitext(os.path.basename(ruta))
+        extension = extension.lower()
+        tipo = self._EXTENSION_A_TIPO_REPO.get(extension)
+        if not tipo:
+            self.mostrar_snackbar('Formato de archivo no soportado.')
+            return
+
+        try:
+            tamaño_bytes = os.path.getsize(ruta)
+        except OSError:
+            self.mostrar_snackbar('El archivo no existe o es inválido')
+            return
+
+        if tamaño_bytes <= 0:
+            self.mostrar_snackbar('El archivo está vacío.')
+            return
+        if tamaño_bytes > self._MAX_BYTES_SUBIDA_REPO:
+            self.mostrar_snackbar('El archivo supera el límite de 100MB.')
+            return
+
         tamaño_mb = round(tamaño_bytes / (1000 * 1000), 2)
         self.pantalla_upload.ruta = ruta
         self.pantalla_upload.nombre_archivo = nombre
-        extension_a_tipo = {".pdf": "PDF", ".doc": "Documento de word", ".docx": "Documento de word",
-                            ".xls": "Hoja de Excel", ".xlsx": "Hoja de Excel", ".jpg": "Imagen",
-                            ".png": "Imagen", ".epub": "Libro"}
         self.pantalla_upload.extension = extension
-        self.pantalla_upload.tipo = extension_a_tipo[extension]
+        self.pantalla_upload.tipo = tipo
         self.pantalla_upload.peso_documento = tamaño_mb
 
     def subir_archivo(self):
         # --- BLOQUE 1: HILO PRINCIPAL (Validaciones e Interfaz) ---
         pu = self.pantalla_upload
+        tema_texto = (pu.ids.campo_tema.text or "").strip()
+        autor_texto = (pu.ids.campo_autor_profesor.text or "").strip()
+        extension_limpia = (pu.extension or "").lower()
         
         if not pu.codigo_materia:
             self.mostrar_snackbar('Selecciona la materia.')
@@ -5502,22 +5877,53 @@ class Widget_Principal(ScreenManager):
         if pu.nombre_archivo == "---":
             self.mostrar_snackbar('Selecciona el archivo a subir.')
             return
-        if not pu.ids.campo_tema.text or pu.ids.campo_tema.error:
+        if not tema_texto or pu.ids.campo_tema.error:
             self.mostrar_snackbar('Escribe un tema válido.')
             return
-        if not pu.ids.campo_autor_profesor.text or pu.ids.campo_autor_profesor.error:
+        if not autor_texto or pu.ids.campo_autor_profesor.error:
             self.mostrar_snackbar('Escribe un autor/profesor válido.')
             return
         if pu.categoria == "---":
             self.mostrar_snackbar('Selecciona una categoria.')
             return
-
-        ruta_archivo = pu.ruta
-        if not os.path.exists(ruta_archivo):
-            print(f"Error crítico: El archivo no existe en la ruta {ruta_archivo}")
+        if extension_limpia not in self._EXTENSION_A_TIPO_REPO:
+            self.mostrar_snackbar('Formato de archivo no soportado.')
             return
 
-        nombre_archivo = f"{pu.ids.campo_tema.text}{pu.extension}"
+        ruta_archivo = pu.ruta
+        if not ruta_archivo or not os.path.isfile(ruta_archivo):
+            Logger.error("Error al subir: el archivo seleccionado no existe o es inválido.")
+            self.mostrar_snackbar('El archivo no existe o es inválido.')
+            return
+
+        try:
+            tamaño_bytes = os.path.getsize(ruta_archivo)
+        except OSError:
+            self.mostrar_snackbar('El archivo no existe o es inválido.')
+            return
+        if tamaño_bytes <= 0:
+            self.mostrar_snackbar('El archivo está vacío.')
+            return
+        if tamaño_bytes > self._MAX_BYTES_SUBIDA_REPO:
+            self.mostrar_snackbar('El archivo supera el límite de 100MB.')
+            return
+
+        auth_data = STORE.get('auth') if STORE.exists('auth') else None
+        user_id = auth_data.get('user_id') if isinstance(auth_data, dict) else None
+        if not user_id:
+            self.mostrar_snackbar('Debes iniciar sesión en una cuenta primero.')
+            return
+
+        nombre_archivo = f"{tema_texto}{extension_limpia}"
+        metadatos = {
+            "cod_materia": pu.codigo_materia,
+            "tipo": pu.tipo,
+            "categoria": pu.categoria,
+            "nombre_autor": autor_texto,
+            "peso_documento": pu.peso_documento,
+            "id_autor": user_id,
+            "unidad": pu.unidad if pu.unidad in self._UNIDADES_VALIDAS_REPO else "Todas",
+        }
 
         # Construcción y bloqueo visual (MDDialog)
         dialogo_informacion = MDDialog(
@@ -5553,10 +5959,11 @@ class Widget_Principal(ScreenManager):
         # Delegación estricta al hilo secundario
         threading.Thread(
             target=self._hilo_secundario_subida, 
-            args=(ruta_archivo, nombre_archivo, headers_seguros, dialogo_informacion)
+            args=(ruta_archivo, nombre_archivo, headers_seguros, dialogo_informacion, metadatos),
+            daemon=True,
         ).start()
 
-    def _hilo_secundario_subida(self, ruta_archivo, nombre_archivo, headers, dialogo):
+    def _hilo_secundario_subida(self, ruta_archivo, nombre_archivo, headers, dialogo, metadatos=None):
         # --- BLOQUE 2: HILO SECUNDARIO (Subida Fragmentada / Chunked Upload) ---
         import requests
         import mimetypes
@@ -5564,13 +5971,23 @@ class Widget_Principal(ScreenManager):
         url = f"{BASE_URL}/storage/buckets/{BUCKET_ID}/files"
         
         # El límite estricto de Appwrite Cloud es de 5MB por transacción
-        CHUNK_SIZE = 5 * 1024 * 1024  
-        tamaño_total = os.path.getsize(ruta_archivo)
+        CHUNK_SIZE = 5 * 1024 * 1024
+        try:
+            tamaño_total = os.path.getsize(ruta_archivo)
+        except OSError as e:
+            err_tipo = type(e).__name__
+            Clock.schedule_once(lambda dt, msg=err_tipo, d=dialogo: self._subida_fallida(msg, d), 0)
+            return
+
+        if tamaño_total <= 0:
+            Clock.schedule_once(lambda dt, d=dialogo: self._subida_fallida("Archivo vacío", d), 0)
+            return
 
         tipo_mime, _ = mimetypes.guess_type(ruta_archivo)
         if tipo_mime is None:
             tipo_mime = 'application/octet-stream'
 
+        datos_json = None
         try:
             file_id = 'unique()'
             bytes_enviados = 0
@@ -5589,75 +6006,155 @@ class Widget_Principal(ScreenManager):
                     # Estructura obligatoria de Appwrite para ensamblar fragmentos
                     headers_chunk = headers.copy()
                     headers_chunk['Content-Range'] = f"bytes {bytes_enviados}-{rango_fin}/{tamaño_total}"
+                    if file_id != 'unique()':
+                        headers_chunk['X-Appwrite-ID'] = file_id
 
                     paquete_archivo = {'file': (nombre_archivo, chunk, tipo_mime)}
                     paquete_datos = {'fileId': file_id}
 
-                    respuesta = requests.post(url, headers=headers_chunk, data=paquete_datos, files=paquete_archivo)
+                    respuesta = requests.post(
+                        url,
+                        headers=headers_chunk,
+                        data=paquete_datos,
+                        files=paquete_archivo,
+                        timeout=(10, 120),
+                        verify=certifi.where(),
+                    )
 
                     # El servidor devuelve HTTP 201 (Created) o HTTP 200 (OK) en fragmentos intermedios
                     if respuesta.status_code not in (200, 201):
-                        error_msg = f"HTTP {respuesta.status_code}: {respuesta.text}"
-                        Clock.schedule_once(lambda dt: self._subida_fallida(error_msg, dialogo), 0)
+                        sc = respuesta.status_code
+                        Clock.schedule_once(
+                            lambda dt, sc=sc, d=dialogo: self._subida_fallida(f"HTTP {sc}", d, status_code=sc),
+                            0,
+                        )
                         return
 
                     datos_json = respuesta.json()
 
                     if file_id == 'unique()':
-                        file_id = datos_json.get('$id')
+                        file_id = datos_json.get('$id') if isinstance(datos_json, dict) else None
+                    if not file_id:
+                        Clock.schedule_once(
+                            lambda dt, d=dialogo: self._subida_fallida("ID de archivo faltante", d),
+                            0,
+                        )
+                        return
 
                     bytes_enviados += len(chunk)
 
+            if not isinstance(datos_json, dict) or not datos_json.get('$id'):
+                Clock.schedule_once(
+                    lambda dt, d=dialogo: self._subida_fallida("Respuesta incompleta", d),
+                    0,
+                )
+                return
+
             # Si el bucle finaliza, el archivo se ensambló al 100% en la nube
-            Clock.schedule_once(lambda dt: self._subida_exitosa(datos_json, nombre_archivo, dialogo), 0)
+            Clock.schedule_once(
+                lambda dt, res=datos_json, nom=nombre_archivo, d=dialogo, meta=metadatos: self._subida_exitosa(
+                    res, nom, d, meta
+                ),
+                0,
+            )
 
         except Exception as e:
-            Clock.schedule_once(lambda dt: self._subida_fallida(str(e), dialogo), 0)
+            err_tipo = type(e).__name__
+            Clock.schedule_once(lambda dt, msg=err_tipo, d=dialogo: self._subida_fallida(msg, d), 0)
 
-    def _subida_exitosa(self, resultado, nombre_archivo, dialogo):
+    def _subida_exitosa(self, resultado, nombre_archivo, dialogo, metadatos=None):
         # --- BLOQUE 3A: RETORNO AL HILO PRINCIPAL (Éxito) ---
         dialogo.dismiss()
-        file_id = resultado.get('$id')
+        file_id = resultado.get('$id') if isinstance(resultado, dict) else None
+        if not file_id:
+            self.mostrar_snackbar('Error al subir el archivo físico.')
+            return
         Logger.info(f"Archivo físico subido al Bucket. ID asignado: {file_id}")
         
         # Enlazamos con el segundo paso: creación del registro en base de datos
-        self.crear_registro_bd(file_id, nombre_archivo)
+        self.crear_registro_bd(file_id, nombre_archivo, metadatos)
 
-    def _subida_fallida(self, error_texto, dialogo):
+    def _subida_fallida(self, error_texto, dialogo, status_code=None):
         # --- BLOQUE 3B: RETORNO AL HILO PRINCIPAL (Fallo) ---
         dialogo.dismiss()
-        self.mostrar_snackbar('Error al subir el archivo físico.')
+        Logger.error(f"Error al subir archivo físico: {error_texto}")
+        if status_code == 401:
+            self._limpiar_sesion_local_repo(mostrar_expirada=True)
+        else:
+            self.mostrar_snackbar('Error al subir el archivo físico.')
 
-    def crear_registro_bd(self, file_id, nombre_archivo):
+    def crear_registro_bd(self, file_id, nombre_archivo, metadatos=None):
         Logger.info("CREANDO REGISTRO EN BASE DE DATOS ---")
         url = f"{BASE_URL}/databases/{DATABASE_ID}/collections/{COLLECTION_ID}/documents"
         url_descarga = f"{BASE_URL}/storage/buckets/{BUCKET_ID}/files/{file_id}/view?project={PROJECT_ID}"
-        pu = self.pantalla_upload
+        if metadatos is None:
+            pu = self.pantalla_upload
+            auth_data = STORE.get('auth') if STORE.exists('auth') else None
+            user_id = auth_data.get('user_id') if isinstance(auth_data, dict) else None
+            metadatos = {
+                "cod_materia": pu.codigo_materia,
+                "tipo": pu.tipo,
+                "categoria": pu.categoria,
+                "nombre_autor": (pu.ids.campo_autor_profesor.text or "").strip(),
+                "peso_documento": pu.peso_documento,
+                "id_autor": user_id,
+                "unidad": pu.unidad if pu.unidad in self._UNIDADES_VALIDAS_REPO else "Todas",
+            }
+        if not metadatos.get("id_autor"):
+            self._eliminar_archivo_bucket(file_id)
+            self.mostrar_snackbar('Error al crear registro de archivo.')
+            return
+
+        codigo_materia = metadatos["cod_materia"]
         body = json.dumps({
             "documentId": "unique()",
             "data": {
                 "nombre_documento": nombre_archivo,
-                "cod_materia": pu.codigo_materia,
-                "tipo": pu.tipo,
+                "cod_materia": codigo_materia,
+                "tipo": metadatos["tipo"],
                 "url_archivo": url_descarga,
                 "reportes": 0,
-                "categoria": pu.categoria,
-                "nombre_autor": pu.ids.campo_autor_profesor.text,
+                "categoria": metadatos["categoria"],
+                "nombre_autor": metadatos["nombre_autor"],
                 "oculto": False,
-                "peso_documento": pu.peso_documento,
-                "id_autor": STORE.get('auth')['user_id'],
-                "unidad": pu.unidad
+                "peso_documento": metadatos["peso_documento"],
+                "id_autor": metadatos["id_autor"],
+                "unidad": metadatos["unidad"],
             }
         })
         
         def exito(req, result):
-            self.mostrar_snackbar("Gracias por tu aporte.', '¡Archivo subido al repositorio!")
+            self.repositorio_cache.pop(codigo_materia, None)
+            if (
+                hasattr(self, 'pantalla_repositorio')
+                and self.pantalla_repositorio
+                and self.pantalla_repositorio.codigo_materia == codigo_materia
+            ):
+                self.seleccionar_materia_repo(codigo_materia, mostrar_aviso=False)
+            self.mostrar_snackbar("Gracias por tu aporte.", "¡Archivo subido al repositorio!")
         def fallo(req, result):
-            self.mostrar_snackbar('Error al crear registro de archivo.')
+            self._eliminar_archivo_bucket(file_id)
+            if self._es_respuesta_401(req, result):
+                self._limpiar_sesion_local_repo(mostrar_expirada=True)
+            else:
+                Logger.error(
+                    f"Error al crear registro de archivo (HTTP {getattr(req, 'resp_status', 'desconocido')})."
+                )
+                self.mostrar_snackbar('Error al crear registro de archivo.')
         def error(req, result):
+            self._eliminar_archivo_bucket(file_id)
+            Logger.error("Error de red al crear registro de archivo.")
             self.mostrar_snackbar('Error al crear registro de archivo.')
             
-        UrlRequest(url, req_body=body, req_headers=self.get_headers(requiere_auth=True), on_success=exito, on_failure=fallo, on_error=error)
+        UrlRequest(
+            url,
+            req_body=body,
+            req_headers=self.get_headers(requiere_auth=True),
+            ca_file=certifi.where(),
+            on_success=exito,
+            on_failure=fallo,
+            on_error=error,
+        )
 
     def dialogo_reglamento(self):
         dialogo_informacion = MDDialog(
