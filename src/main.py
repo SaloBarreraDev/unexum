@@ -6283,7 +6283,7 @@ class MainApp(MDApp):
         elif ref=="politica":
             webbrowser.open("https://docs.google.com/document/d/16mJz5LKKK6wMVRmdDqBrLc7rNaD5qulJDlUclffxa5k/edit?usp=sharing")
         elif ref=="crearcuenta":
-            webbrowser.open("https://salobarreradev.github.io/registro-unexum")
+            webbrowser.open("https://registro-unexum.salobarrera.dev")
 
     def dialogo_crear_copia(self, *args):
         dialogo_advertencia = MDDialog(
